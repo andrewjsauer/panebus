@@ -1,0 +1,280 @@
+"""Worker component - executes commands from Redis queue."""
+
+from __future__ import annotations
+
+import signal
+import subprocess
+import threading
+import time
+from typing import Any
+
+from panebus.config import Config, get_config
+from panebus.logging import bind_context, get_logger
+from panebus.redis_client import RedisClient
+from panebus.schema import Command, DLQEntry, PromptPayload
+
+log = get_logger()
+
+
+class Worker:
+    """A worker that processes commands from a Redis queue.
+
+    Uses the BLMOVE reliable queue pattern:
+    1. Commands are atomically moved to a processing list
+    2. On success, removed from processing list
+    3. On crash, watchdog can recover and requeue
+    """
+
+    def __init__(
+        self,
+        pane_id: str,
+        role: str = "worker",
+        config: Config | None = None,
+    ):
+        self.pane_id = pane_id
+        self.role = role
+        self.config = config or get_config()
+        self.redis = RedisClient(self.config)
+
+        # Thread safety
+        self._lock = threading.Lock()
+        self._current_command: Command | None = None
+        self._shutdown_requested = threading.Event()
+
+        # Bind logging context
+        bind_context(pane_id=pane_id, role=role, component="worker")
+
+    @property
+    def current_command(self) -> Command | None:
+        """Get the currently executing command (thread-safe)."""
+        with self._lock:
+            return self._current_command
+
+    @current_command.setter
+    def current_command(self, cmd: Command | None) -> None:
+        """Set the currently executing command (thread-safe)."""
+        with self._lock:
+            self._current_command = cmd
+
+    def start(self) -> None:
+        """Register and start worker loops."""
+        log.info("worker_starting")
+
+        # Get tmux target
+        target = self._get_tmux_target()
+
+        # Register in Redis
+        self.redis.register_pane(self.pane_id, target, self.role)
+        self.redis.emit_event("worker_started", self.pane_id, {"role": self.role})
+
+        # Setup signal handlers
+        self._setup_signal_handlers()
+
+        # Start heartbeat thread
+        self._heartbeat_thread = threading.Thread(
+            target=self._heartbeat_loop,
+            daemon=True,
+            name=f"heartbeat-{self.pane_id}",
+        )
+        self._heartbeat_thread.start()
+
+        # Run command loop in main thread
+        try:
+            self._command_loop()
+        finally:
+            self._graceful_shutdown()
+
+    def _get_tmux_target(self) -> str:
+        """Get the tmux target for this pane."""
+        try:
+            result = subprocess.run(
+                ["tmux", "display-message", "-p", "#{session_name}:#{window_index}.#{pane_index}"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return result.stdout.strip()
+        except subprocess.CalledProcessError:
+            # Fallback if not in tmux
+            return f"unknown:{self.pane_id}"
+
+    def _setup_signal_handlers(self) -> None:
+        """Setup handlers for graceful shutdown."""
+        signal.signal(signal.SIGTERM, self._handle_signal)
+        signal.signal(signal.SIGINT, self._handle_signal)
+
+    def _handle_signal(self, signum: int, frame: Any) -> None:
+        """Handle shutdown signal."""
+        sig_name = signal.Signals(signum).name
+        log.info("shutdown_signal_received", signal=sig_name)
+
+        # Mark as shutting down so watchdog doesn't respawn
+        self.redis.set_pane_status(self.pane_id, "shutting_down")
+        self._shutdown_requested.set()
+
+    def _heartbeat_loop(self) -> None:
+        """Refresh heartbeat TTL key periodically."""
+        interval = self.config.timing.heartbeat_interval
+
+        while not self._shutdown_requested.is_set():
+            try:
+                self.redis.heartbeat(self.pane_id)
+            except Exception as e:
+                log.error("heartbeat_failed", error=str(e))
+                # If heartbeat fails repeatedly, exit and let watchdog respawn
+                # For MVP, we just log and continue
+
+            self._shutdown_requested.wait(interval)
+
+    def _command_loop(self) -> None:
+        """Process commands from queue using reliable BLMOVE pattern."""
+        log.info("command_loop_started")
+
+        while not self._shutdown_requested.is_set():
+            # Atomic move: queue -> processing
+            raw = self.redis.pop_command(self.pane_id)
+
+            if raw is None:
+                # Timeout, loop back and check shutdown
+                continue
+
+            try:
+                cmd = Command.from_json(raw)
+                log.info("command_received", command_id=cmd.id, type=cmd.type)
+
+                # Idempotency check
+                if self.redis.is_executed(cmd.id):
+                    log.info("command_skipped_duplicate", command_id=cmd.id)
+                    self.redis.ack_command(self.pane_id, raw)
+                    continue
+
+                # Set current command (for graceful shutdown)
+                self.current_command = cmd
+
+                # Emit started event
+                self.redis.emit_event(
+                    "command_started",
+                    self.pane_id,
+                    {"command_id": cmd.id, "type": cmd.type},
+                )
+
+                # Execute with timeout
+                result = self._execute(cmd)
+
+                # Success path
+                self.redis.ack_command(self.pane_id, raw)
+                self.redis.mark_executed(cmd.id)
+                self.redis.emit_event(
+                    "command_succeeded",
+                    self.pane_id,
+                    {"command_id": cmd.id, "result": str(result)[:200]},
+                )
+
+                log.info("command_succeeded", command_id=cmd.id)
+
+            except Exception as e:
+                log.error(
+                    "command_failed",
+                    command_id=cmd.id if "cmd" in dir() else "unknown",
+                    error=str(e),
+                )
+
+                # Failure path - move to DLQ
+                self.redis.ack_command(self.pane_id, raw)
+                self._send_to_dlq(raw, str(e), type(e).__name__)
+
+                if "cmd" in dir():
+                    self.redis.emit_event(
+                        "command_failed",
+                        self.pane_id,
+                        {"command_id": cmd.id, "error": str(e)},
+                    )
+
+            finally:
+                self.current_command = None
+
+    def _execute(self, cmd: Command) -> Any:
+        """Execute a command based on its type."""
+        if cmd.type == "ping":
+            return "pong"
+
+        elif cmd.type == "prompt":
+            return self._handle_prompt(cmd)
+
+        elif cmd.type == "shutdown":
+            self._shutdown_requested.set()
+            return "shutting_down"
+
+        else:
+            raise ValueError(f"Unknown command type: {cmd.type}")
+
+    def _handle_prompt(self, cmd: Command) -> str:
+        """Handle a prompt command.
+
+        For MVP, this just logs the prompt and returns a placeholder.
+        Real implementation would send to an agent process.
+        """
+        payload = PromptPayload.model_validate(cmd.payload)
+        log.info("prompt_received", text=payload.text[:100])
+
+        # TODO: Integrate with actual agent process
+        # For now, return acknowledgment
+        return f"Received prompt: {payload.text[:50]}..."
+
+    def _send_to_dlq(self, raw_command: str, error: str, error_type: str) -> None:
+        """Send failed command to dead letter queue."""
+        try:
+            cmd = Command.from_json(raw_command)
+            entry = DLQEntry(
+                original_command=cmd,
+                error=error,
+                error_type=error_type,
+                pane_id=self.pane_id,
+            )
+            self.redis.push_dlq(entry.to_json())
+        except Exception as e:
+            log.error("dlq_push_failed", error=str(e))
+
+    def _graceful_shutdown(self) -> None:
+        """Clean deregistration on shutdown."""
+        log.info("graceful_shutdown_starting")
+
+        # Wait for current command (max 30s)
+        for _ in range(30):
+            if self.current_command is None:
+                break
+            time.sleep(1)
+
+        # Deregister
+        self.redis.deregister_pane(self.pane_id)
+        self.redis.emit_event("worker_shutdown", self.pane_id)
+
+        log.info("worker_shutdown_complete")
+
+
+def get_pane_id() -> str:
+    """Get the tmux pane ID for this process."""
+    try:
+        result = subprocess.run(
+            ["tmux", "display-message", "-p", "#{pane_id}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return result.stdout.strip()
+    except subprocess.CalledProcessError:
+        # Not in tmux, generate a unique ID
+        import uuid
+
+        return f"standalone-{uuid.uuid4().hex[:8]}"
+
+
+def main(role: str = "worker") -> None:
+    """Main entrypoint for worker."""
+    pane_id = get_pane_id()
+    worker = Worker(pane_id=pane_id, role=role)
+    worker.start()
+
+
+if __name__ == "__main__":
+    main()

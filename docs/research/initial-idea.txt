@@ -1,0 +1,281 @@
+PaneBus flow
+
+0. Goal and invariants
+	•	tmux is the execution surface and interactive console.
+	•	Redis is the shared control plane.
+	•	Workers never coordinate by tmux send keys. They coordinate by messages.
+	•	Liveness is explicit (heartbeats). Recovery is automatic (respawn).
+	•	Addressing is pane scoped (every worker has an identity).
+
+⸻
+
+1. Bootstrap
+
+1.1 Start Redis
+	•	Redis runs locally or on a reachable host.
+	•	Required: low latency, stable connection.
+	•	Optional: persistence (Append Only File) if you want replay after reboot.
+
+1.2 Create tmux session
+	•	A session is created with:
+	•	Admin pane
+	•	One watchdog pane (can be combined with Admin at first)
+	•	N worker panes
+
+1.3 Pane identity registration
+
+Each worker pane determines its identity at startup:
+	•	pane_id from tmux (example %12)
+	•	pane_target from tmux (example swarm:0.2)
+	•	role or name (optional, like worker-vision)
+
+Then it registers in Redis:
+	•	HSET panes:<pane_id> target <pane_target> role <role> started_at <ts>
+	•	SADD panes:active <pane_id>
+
+This is the “service discovery” moment.
+
+⸻
+
+2. Control plane data model in Redis
+
+Keep it small and boring.
+
+2.1 Heartbeat keys
+
+Option A (recommended): TTL key per pane
+	•	SET hb:<pane_id> <ts> EX 120
+
+Meaning:
+	•	If key exists, pane is alive.
+	•	If key expires, pane is dead or wedged.
+
+2.2 Command queues
+
+One queue per pane (lists)
+	•	LPUSH cmd:<pane_id> <command_json>
+	•	Worker blocks on BLPOP cmd:<pane_id> 0
+
+Command message shape (example fields):
+	•	id (unique)
+	•	type (prompt, run, send_keys, shell, etc.)
+	•	payload (prompt text, args)
+	•	reply_to (optional queue or stream)
+	•	trace_id (for metrics)
+
+2.3 Events and metrics
+
+Append only event log (stream) or simple list
+	•	XADD events * pane_id <id> event <name> data <json>
+or
+	•	LPUSH events <json>
+
+Common events:
+	•	worker_started
+	•	heartbeat
+	•	command_received
+	•	command_started
+	•	command_succeeded
+	•	command_failed
+	•	respawned
+	•	deadlettered
+
+2.4 Dead letter queue
+
+For commands that fail or time out
+	•	LPUSH dlq <command_json_with_error>
+
+⸻
+
+3. Runtime loops
+
+3.1 Worker loop (inside each worker pane)
+
+The worker process runs two loops.
+
+Loop A: heartbeat
+	•	Every 5 to 15 seconds:
+	•	refresh hb:<pane_id> with TTL 120 seconds
+	•	emit a heartbeat event (optional)
+
+Loop B: command execution
+	•	Block on BLPOP cmd:<pane_id> 0
+	•	Parse command
+	•	Emit command_started
+	•	Execute:
+	•	For prompting an agent: send prompt into agent process stdin
+	•	For tool actions: run local shell command or call script
+	•	Emit command_succeeded or command_failed
+	•	On failure: push to dlq with error context
+
+Important behavior choice:
+	•	Decide whether the worker is single threaded (one command at a time) or can spawn subprocesses.
+	•	Single threaded is simpler and safer for early versions.
+
+3.2 Admin loop (operator plus router)
+
+Admin responsibilities:
+	•	Discover panes from panes:active and panes:<pane_id>
+	•	Provide ways to target workers:
+	•	broadcast to all
+	•	select by role
+	•	select by a specific pane id
+	•	Publish commands:
+	•	LPUSH cmd:<pane_id> <command_json>
+	•	Optionally subscribe to events:
+	•	show a live dashboard
+	•	feed metrics pipeline
+
+Admin also owns “policy”:
+	•	retries
+	•	rate limits
+	•	routing decisions
+	•	timeouts for commands
+
+3.3 Watchdog loop (health and recovery)
+
+Every few seconds:
+	•	Iterate panes:active
+	•	For each pane id:
+	•	check EXISTS hb:<pane_id>
+	•	If missing:
+	•	emit worker_stale
+	•	tmux respawn-pane -k -t <pane_target> "bash worker.sh"
+	•	update registration (new started_at)
+	•	emit respawned
+
+Optional safety:
+	•	backoff if a pane is crash looping
+	•	mark as quarantined if it respawns more than N times in M minutes
+
+⸻
+
+4. Prompting flow (the key user experience)
+
+4.1 Operator sends a prompt
+	•	Admin constructs a command:
+	•	type: prompt
+	•	payload: the prompt text
+	•	metadata: target pane id
+
+4.2 Worker receives it
+	•	Worker passes prompt to the agent process running in the pane.
+
+4.3 Agent uses pane aware context
+
+Your trick: embed pane_id in system context.
+
+That enables:
+	•	Agent logs always include pane_id
+	•	Any action that needs tmux targeting can be addressed correctly
+	•	If you do allow “send keys” actions, they target the correct pane by default
+
+But keep the orchestration outside:
+	•	The agent should not decide where to send keys.
+	•	The agent should emit an intent event, and Admin translates it into commands.
+
+Example:
+	•	Agent emits: “I need to ask worker-2 to parse this file”
+	•	Admin routes: LPUSH cmd:<pane_id_of_worker2> ...
+
+⸻
+
+5. Persistence and deploy safety
+
+5.1 tmux resurrect snapshot
+
+Before deploy:
+	•	trigger tmux resurrect save
+	•	store current pane layout and commands
+
+5.2 Redis persistence choice
+
+Two modes:
+	•	ephemeral: fast, simplest. Restart means losing queues and events.
+	•	durable: enable Append Only File for command and event durability.
+
+Recommended path:
+	•	start ephemeral while prototyping
+	•	add durability once you care about replay and audit
+
+⸻
+
+6. Observability and metrics
+
+6.1 Log capture
+
+Workers emit structured events to Redis (stream or list).
+A separate metrics process (or Admin) reads events and forwards to:
+	•	file
+	•	database
+	•	an observability backend
+
+APIWrapper style integration fits here:
+	•	it translates logs to structured metrics without touching panes.
+
+6.2 Minimal metrics to start
+	•	command throughput per worker
+	•	average command duration
+	•	failures per worker
+	•	respawns per worker
+	•	queue depth per worker (LLEN cmd:<pane_id>)
+
+⸻
+
+7. Failure modes and handling
+
+7.1 Worker process crashes
+	•	Heartbeat stops
+	•	Watchdog respawns pane
+	•	Any in flight command:
+	•	either lost (simple mode)
+	•	or recovered if you implement “lease” semantics
+
+7.2 Worker hangs
+	•	Heartbeat stops
+	•	Same recovery path as crash
+	•	This is why heartbeats matter
+
+7.3 Redis unavailable
+	•	Workers cannot heartbeat or receive commands
+	•	Decide policy:
+	•	workers exit fast
+	•	or workers keep running but do not accept new work
+	•	Watchdog should detect Redis failure and avoid respawning everything blindly
+
+⸻
+
+8. Planning checklist for your research
+
+Phase 1: minimal viable PaneBus
+	•	tmux session bootstrap script
+	•	worker registers pane id and heartbeats with TTL
+	•	admin can list panes and push commands
+	•	worker blocks on BLPOP and prints commands
+	•	watchdog respawns missing heartbeat panes
+
+Phase 2: reliability
+	•	dead letter queue with errors
+	•	crash loop protection
+	•	command timeouts
+	•	event stream for observability
+
+Phase 3: agent integration
+	•	define prompt command schema
+	•	implement reply channels
+	•	router policy for multi agent workflows
+
+Phase 4: persistence
+	•	Redis Append Only File or streams with consumer groups
+	•	replay tooling for dead letters
+	•	snapshot plus restore strategy across deploys
+
+⸻
+
+Working mental model
+	•	tmux is the rack of machines.
+	•	Redis is the backplane.
+	•	Workers are dumb executors.
+	•	Admin and Watchdog are the brainstem.
+
+Once you keep that separation, the design stays clean, and it will not quietly mutate into an unmaintainable pile of send keys hacks.
