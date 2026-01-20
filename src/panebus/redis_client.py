@@ -182,14 +182,17 @@ class RedisClient:
         Returns None if timeout expires.
         """
         timeout = self.config.timing.blmove_timeout
-        result = self._client.blmove(
-            f"cmd:{pane_id}",
-            f"processing:{pane_id}",
-            timeout,
-            "RIGHT",
-            "LEFT",
-        )
-        return result  # type: ignore[return-value]
+        try:
+            result = self._client.blmove(
+                f"cmd:{pane_id}",
+                f"processing:{pane_id}",
+                timeout,
+                "RIGHT",
+                "LEFT",
+            )
+            return result  # type: ignore[return-value]
+        except redis.exceptions.TimeoutError:
+            return None  # Normal timeout, loop continues
 
     def ack_command(self, pane_id: str, command_json: str) -> None:
         """Acknowledge command completion (remove from processing)."""

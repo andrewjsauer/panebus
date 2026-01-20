@@ -15,7 +15,7 @@ class RedisConfig:
     )
     password: str | None = field(default_factory=lambda: os.getenv("PANEBUS_REDIS_PASSWORD"))
     max_connections: int = 10
-    socket_timeout: float = 5.0
+    socket_timeout: float = 30.0  # Must be > blmove_timeout
     socket_connect_timeout: float = 2.0
     retry_on_timeout: bool = True
     health_check_interval: int = 30
