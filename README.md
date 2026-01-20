@@ -70,7 +70,7 @@ pip install -r requirements.txt
 
 ### Requirements
 
-- Python 3.10+
+- Python 3.11+
 - Redis 6.2+ (for BLMOVE support)
 - tmux 3.0+
 
@@ -224,10 +224,32 @@ panebus events [--count N]
 | Type | Description | Payload |
 |------|-------------|---------|
 | `ping` | Health check | None |
-| `prompt` | Send text to agent | `{"text": "...", "context": {...}}` |
+| `prompt` | Send text to Claude Code | `{"text": "...", "context": {"working_dir": "..."}}` |
 | `shutdown` | Graceful shutdown | None |
-| `reload` | Reload configuration | None |
-| `cancel` | Cancel current task | `{"task_id": "..."}` |
+
+### Claude Code Integration
+
+PaneBus workers invoke Claude Code CLI for `prompt` commands:
+
+```bash
+# Install Claude Code CLI
+npm install -g @anthropic-ai/claude-code
+
+# Install plugins (optional but recommended)
+claude /install-plugin https://github.com/EveryInc/compound-engineering-plugin
+```
+
+When a worker receives a prompt command, it runs:
+```bash
+claude --dangerously-skip-permissions -p "your prompt text"
+```
+
+The `--dangerously-skip-permissions` flag enables autonomous execution without permission prompts.
+
+**Example dispatch with working directory:**
+```bash
+panebus dispatch %1 prompt --payload '{"text": "Fix the failing tests", "context": {"working_dir": "/path/to/project"}}'
+```
 
 ### Custom Command Handling
 
@@ -338,8 +360,7 @@ pane-bus/
 - Type hints on all public functions
 - Pydantic V2 for data validation
 - structlog for structured logging
-- Black for formatting
-- Ruff for linting
+- Ruff for linting and formatting
 
 ## Production Considerations
 

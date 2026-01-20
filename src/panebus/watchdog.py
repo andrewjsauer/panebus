@@ -238,6 +238,11 @@ class Watchdog:
             target = meta.get("target")
 
             if target:
+                # Validate target format to prevent injection
+                if not self._validate_target(target):
+                    log.error("unquarantine_failed_invalid_target", pane_id=pane_id, target=target)
+                    return False
+
                 try:
                     result = subprocess.run(
                         ["tmux", "list-panes", "-t", target.rsplit(".", 1)[0], "-F", "#{pane_id}"],

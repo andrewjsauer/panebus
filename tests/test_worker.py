@@ -134,28 +134,29 @@ class TestWorkerCommandExecution:
     def test_execute_prompt(
         self, redis_client: RedisClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Test executing a prompt command."""
+        """Test executing a prompt command invokes Claude CLI."""
         worker = Worker(pane_id="%1")
         monkeypatch.setattr(worker, "redis", redis_client)
 
-        cmd = Command(type="prompt", payload={"text": "Hello, agent!"})
-        result = worker._execute(cmd)
+        # Mock subprocess.run to avoid actually invoking Claude
+        mock_result = MagicMock()
+        mock_result.returncode = 0
+        mock_result.stdout = "Claude response: processed your prompt"
+        mock_result.stderr = ""
 
-        assert "Received prompt" in result
-        assert "Hello" in result
+        with patch("panebus.worker.subprocess.run", return_value=mock_result) as mock_run:
+            cmd = Command(type="prompt", payload={"text": "Hello, agent!"})
+            result = worker._execute(cmd)
 
-    def test_execute_unknown_command_raises(
-        self, redis_client: RedisClient, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Test executing unknown command raises error."""
-        worker = Worker(pane_id="%1")
-        monkeypatch.setattr(worker, "redis", redis_client)
+            # Verify Claude was called with correct args
+            mock_run.assert_called_once()
+            call_args = mock_run.call_args
+            assert call_args[0][0][0] == "claude"
+            assert "--dangerously-skip-permissions" in call_args[0][0]
+            assert "-p" in call_args[0][0]
+            assert "Hello, agent!" in call_args[0][0]
 
-        # Create command with shell type (valid in schema but not handled)
-        cmd = Command(type="shell")
-
-        with pytest.raises(ValueError, match="Unknown command type"):
-            worker._execute(cmd)
+        assert "Claude response" in result
 
 
 class TestWorkerDLQ:

@@ -16,7 +16,7 @@ class Command(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    type: Literal["prompt", "shell", "ping", "shutdown"]
+    type: Literal["prompt", "ping", "shutdown"]
     payload: dict[str, Any] = Field(default_factory=dict)
     timeout_ms: int = Field(default=300_000, ge=1000, le=3_600_000)
     reply_to: str | None = None

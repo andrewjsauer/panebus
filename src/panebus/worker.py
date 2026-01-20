@@ -138,6 +138,7 @@ class Worker:
                 # Timeout, loop back and check shutdown
                 continue
 
+            cmd: Command | None = None
             try:
                 cmd = Command.from_json(raw)
                 log.info("command_received", command_id=cmd.id, type=cmd.type)
@@ -175,7 +176,7 @@ class Worker:
             except Exception as e:
                 log.error(
                     "command_failed",
-                    command_id=cmd.id if "cmd" in dir() else "unknown",
+                    command_id=cmd.id if cmd is not None else "unknown",
                     error=str(e),
                 )
 
@@ -183,7 +184,7 @@ class Worker:
                 self.redis.ack_command(self.pane_id, raw)
                 self._send_to_dlq(raw, str(e), type(e).__name__)
 
-                if "cmd" in dir():
+                if cmd is not None:
                     self.redis.emit_event(
                         "command_failed",
                         self.pane_id,
@@ -209,17 +210,52 @@ class Worker:
             raise ValueError(f"Unknown command type: {cmd.type}")
 
     def _handle_prompt(self, cmd: Command) -> str:
-        """Handle a prompt command.
+        """Handle a prompt command by invoking Claude Code CLI.
 
-        For MVP, this just logs the prompt and returns a placeholder.
-        Real implementation would send to an agent process.
+        Runs claude with --dangerously-skip-permissions for autonomous execution.
         """
         payload = PromptPayload.model_validate(cmd.payload)
         log.info("prompt_received", text=payload.text[:100])
 
-        # TODO: Integrate with actual agent process
-        # For now, return acknowledgment
-        return f"Received prompt: {payload.text[:50]}..."
+        # Build claude command
+        claude_args = [
+            "claude",
+            "--dangerously-skip-permissions",
+            "-p",  # Print mode - non-interactive
+            payload.text,
+        ]
+
+        # Add working directory if specified
+        working_dir = payload.context.get("working_dir") if payload.context else None
+
+        try:
+            result = subprocess.run(
+                claude_args,
+                capture_output=True,
+                text=True,
+                timeout=self.config.timing.command_timeout,
+                cwd=working_dir,
+            )
+
+            if result.returncode != 0:
+                log.warning(
+                    "claude_nonzero_exit",
+                    returncode=result.returncode,
+                    stderr=result.stderr[:500] if result.stderr else None,
+                )
+
+            output = result.stdout or result.stderr or "No output"
+            log.info("claude_completed", output_length=len(output))
+            return output
+
+        except subprocess.TimeoutExpired:
+            log.error("claude_timeout", timeout=self.config.timing.command_timeout)
+            raise
+        except FileNotFoundError as e:
+            log.error("claude_not_found")
+            raise RuntimeError(
+                "Claude Code CLI not found. Install with: npm install -g @anthropic-ai/claude-code"
+            ) from e
 
     def _send_to_dlq(self, raw_command: str, error: str, error_type: str) -> None:
         """Send failed command to dead letter queue."""
