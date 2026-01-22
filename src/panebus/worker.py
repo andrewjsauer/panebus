@@ -437,7 +437,19 @@ Execute the {workflow_cmd.phase} phase for this workflow."""
 
 
 def get_pane_id() -> str:
-    """Get the tmux pane ID for this process."""
+    """Get the tmux pane ID for this process.
+
+    Uses $TMUX_PANE environment variable which tmux sets for each pane.
+    Falls back to tmux display-message if env var not set.
+    """
+    import os
+
+    # Preferred: use TMUX_PANE env var (set by tmux for each pane)
+    pane_id = os.environ.get("TMUX_PANE")
+    if pane_id:
+        return pane_id
+
+    # Fallback: try tmux display-message (less reliable)
     try:
         result = subprocess.run(
             ["tmux", "display-message", "-p", "#{pane_id}"],
@@ -447,10 +459,11 @@ def get_pane_id() -> str:
         )
         return result.stdout.strip()
     except subprocess.CalledProcessError:
-        # Not in tmux, generate a unique ID
-        import uuid
+        pass
 
-        return f"standalone-{uuid.uuid4().hex[:8]}"
+    # Not in tmux, generate a unique ID
+    import uuid
+    return f"standalone-{uuid.uuid4().hex[:8]}"
 
 
 def main(role: str = "worker") -> None:
