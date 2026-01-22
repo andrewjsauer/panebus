@@ -13,8 +13,13 @@ _configured = False
 _configure_lock = threading.Lock()
 
 
-def configure_logging(level: str = "INFO") -> None:
-    """Configure structlog for JSON output (thread-safe)."""
+def configure_logging(level: str = "INFO", json_format: bool = False) -> None:
+    """Configure structlog for logging output (thread-safe).
+
+    Args:
+        level: Log level (DEBUG, INFO, WARNING, ERROR)
+        json_format: If True, output JSON. If False, human-readable format.
+    """
     global _configured
 
     # Fast path - already configured
@@ -34,16 +39,27 @@ def configure_logging(level: str = "INFO") -> None:
             level=getattr(logging, level.upper()),
         )
 
+        # Build processor chain
+        processors: list[Any] = [
+            structlog.contextvars.merge_contextvars,
+            structlog.processors.add_log_level,
+            structlog.processors.TimeStamper(fmt="%H:%M:%S" if not json_format else "iso"),
+            structlog.processors.StackInfoRenderer(),
+            structlog.processors.format_exc_info,
+        ]
+
+        # Choose renderer based on format
+        if json_format:
+            processors.append(structlog.processors.JSONRenderer())
+        else:
+            processors.append(structlog.dev.ConsoleRenderer(
+                colors=True,
+                exception_formatter=structlog.dev.plain_traceback,
+            ))
+
         # Configure structlog
         structlog.configure(
-            processors=[
-                structlog.contextvars.merge_contextvars,
-                structlog.processors.add_log_level,
-                structlog.processors.TimeStamper(fmt="iso"),
-                structlog.processors.StackInfoRenderer(),
-                structlog.processors.format_exc_info,
-                structlog.processors.JSONRenderer(),
-            ],
+            processors=processors,
             wrapper_class=structlog.make_filtering_bound_logger(getattr(logging, level.upper())),
             context_class=dict,
             logger_factory=structlog.PrintLoggerFactory(),

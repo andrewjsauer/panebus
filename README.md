@@ -72,7 +72,7 @@ pip install -r requirements.txt
 
 - Python 3.11+
 - Redis 6.2+ (for BLMOVE support)
-- tmux 3.0+
+- tmux 3.0+ (workers must run inside tmux panes)
 
 ## Quick Start
 
@@ -88,14 +88,16 @@ brew install redis && brew services start redis
 
 ### 2. Create a tmux session with workers
 
+**Important**: Workers must run inside tmux panes. The worker automatically detects its pane ID from tmux (e.g., `%0`, `%1`). Running outside tmux generates a random standalone ID which is harder to work with.
+
 ```bash
 # Create a new tmux session
 tmux new-session -d -s panebus -n main
 
 # Split into panes and start workers
 tmux split-window -t panebus:main
-tmux send-keys -t panebus:main.0 'panebus worker --pane-id %1 --role processor' Enter
-tmux send-keys -t panebus:main.1 'panebus worker --pane-id %2 --role processor' Enter
+tmux send-keys -t panebus:main.0 'panebus worker --role processor' Enter
+tmux send-keys -t panebus:main.1 'panebus worker --role processor' Enter
 
 # Attach to see the workers
 tmux attach -t panebus
@@ -174,14 +176,14 @@ PANEBUS_LOG_LEVEL=DEBUG
 ### Worker Commands
 
 ```bash
-# Start a worker
-panebus worker --pane-id %1 --role processor
+# Start a worker inside a tmux pane (auto-detects pane ID)
+panebus worker --role processor
 
 # Options:
-#   --pane-id    Unique identifier (required, format: %N)
-#   --target     tmux target for respawn (default: auto-detect)
 #   --role       Worker role for routing (default: worker)
 ```
+
+**Note**: Run workers inside tmux panes. The pane ID (e.g., `%0`) is auto-detected and used for command routing. Running outside tmux generates a random `standalone-*` ID.
 
 ### Watchdog Commands
 

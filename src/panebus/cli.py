@@ -17,9 +17,10 @@ from panebus.schema import Command
 @click.group()
 @click.version_option(version=__version__)
 @click.option("--log-level", default="INFO", help="Log level (DEBUG, INFO, WARNING, ERROR)")
-def main(log_level: str) -> None:
+@click.option("--json-logs", is_flag=True, help="Output logs as JSON instead of human-readable")
+def main(log_level: str, json_logs: bool) -> None:
     """PaneBus - Distributed worker coordination using tmux and Redis."""
-    configure_logging(log_level)
+    configure_logging(log_level, json_format=json_logs)
 
 
 @main.command()
@@ -430,6 +431,135 @@ def orchestrator_cmd() -> None:
     from panebus.orchestrator import main as orchestrator_main
 
     orchestrator_main()
+
+
+@main.command("workflow-setup")
+@click.option("--session", "-s", default="panebus", help="tmux session name")
+@click.option("--attach/--no-attach", default=True, help="Attach to session after setup")
+def workflow_setup(session: str, attach: bool) -> None:
+    """Set up tmux session with all workflow panes.
+
+    Creates a tmux session with 5 panes:
+      - Pane 0: Orchestrator
+      - Pane 1: Reviewer
+      - Pane 2: Planner
+      - Pane 3: Worker
+      - Pane 4: Compounder
+
+    Example:
+        panebus workflow-setup --session myworkflow
+    """
+    import shutil
+    import subprocess
+
+    # Check tmux is available
+    if not shutil.which("tmux"):
+        click.echo("Error: tmux not found. Please install tmux first.", err=True)
+        sys.exit(1)
+
+    # Check if session already exists
+    result = subprocess.run(
+        ["tmux", "has-session", "-t", session],
+        capture_output=True,
+    )
+    if result.returncode == 0:
+        click.echo(f"Session '{session}' already exists.", err=True)
+        click.echo(f"Attach with: tmux attach -t {session}")
+        click.echo(f"Or kill it with: tmux kill-session -t {session}")
+        sys.exit(1)
+
+    click.echo(f"Creating tmux session '{session}' with workflow panes...")
+
+    # Get the panebus command path
+    panebus_cmd = shutil.which("panebus") or "python -m panebus.cli"
+
+    # Create session with first pane (orchestrator placeholder)
+    subprocess.run([
+        "tmux", "new-session", "-d", "-s", session, "-n", "workflow",
+    ], check=True)
+
+    # Split into 5 panes (2x2 grid + 1)
+    # Start with horizontal split
+    subprocess.run(["tmux", "split-window", "-t", f"{session}:workflow", "-h"], check=True)
+    # Split left side vertically
+    subprocess.run(["tmux", "split-window", "-t", f"{session}:workflow.0", "-v"], check=True)
+    # Split right side vertically
+    subprocess.run(["tmux", "split-window", "-t", f"{session}:workflow.2", "-v"], check=True)
+    # Add 5th pane at bottom
+    subprocess.run(["tmux", "split-window", "-t", f"{session}:workflow.3", "-v"], check=True)
+
+    # Define roles for each pane
+    roles = [
+        ("orchestrator", "Orchestrator - coordinates workflow phases"),
+        ("reviewer", "Reviewer - analyzes codebase"),
+        ("planner", "Planner - creates implementation plans"),
+        ("worker", "Worker - executes the plan"),
+        ("compounder", "Compounder - documents learnings"),
+    ]
+
+    # Start workers in each pane
+    for i, (role, description) in enumerate(roles):
+        click.echo(f"  Pane {i}: {description}")
+        # Send command to start worker with role
+        subprocess.run([
+            "tmux", "send-keys", "-t", f"{session}:workflow.{i}",
+            f"{panebus_cmd} worker --role {role}", "Enter"
+        ], check=True)
+
+    # Set pane titles for easy identification
+    for i, (role, _) in enumerate(roles):
+        subprocess.run([
+            "tmux", "select-pane", "-t", f"{session}:workflow.{i}",
+            "-T", role
+        ], check=True)
+
+    # Enable pane titles display
+    subprocess.run([
+        "tmux", "set-option", "-t", session, "pane-border-status", "top"
+    ], check=True)
+    subprocess.run([
+        "tmux", "set-option", "-t", session, "pane-border-format",
+        " #{pane_index}: #{pane_title} "
+    ], check=True)
+
+    click.echo()
+    click.echo(f"Workflow session '{session}' created with 5 panes.")
+    click.echo()
+    click.echo("Roles:")
+    click.echo("  %0 - orchestrator")
+    click.echo("  %1 - reviewer")
+    click.echo("  %2 - planner")
+    click.echo("  %3 - worker")
+    click.echo("  %4 - compounder")
+    click.echo()
+
+    if attach:
+        click.echo(f"Attaching to session...")
+        subprocess.run(["tmux", "attach", "-t", session])
+    else:
+        click.echo(f"Attach with: tmux attach -t {session}")
+
+
+@main.command("workflow-teardown")
+@click.argument("session", default="panebus")
+@click.confirmation_option(prompt="Are you sure you want to kill this session?")
+def workflow_teardown(session: str) -> None:
+    """Tear down a workflow tmux session.
+
+    Kills the tmux session and all its panes.
+    """
+    import subprocess
+
+    result = subprocess.run(
+        ["tmux", "kill-session", "-t", session],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode == 0:
+        click.echo(f"Session '{session}' terminated.")
+    else:
+        click.echo(f"Failed to kill session: {result.stderr}", err=True)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
