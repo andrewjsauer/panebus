@@ -246,5 +246,191 @@ def config() -> None:
     click.echo(f"Log level:           {cfg.log_level}")
 
 
+# Workflow commands
+
+
+@main.command("workflow")
+@click.argument("request")
+@click.option("--working-dir", "-d", default=None, help="Working directory for the workflow")
+@click.option("--run/--no-run", default=False, help="Immediately run the workflow")
+@click.option("--max-retries", default=3, help="Maximum retries per phase")
+def workflow_submit(request: str, working_dir: str | None, run: bool, max_retries: int) -> None:
+    """Submit a new workflow task.
+
+    REQUEST is the task description (e.g., "Add user authentication to the API").
+    """
+    from panebus.orchestrator import Orchestrator
+
+    orchestrator = Orchestrator()
+
+    if run:
+        click.echo(f"Submitting and running workflow: {request[:50]}...")
+        try:
+            workflow = orchestrator.submit_and_run(request, working_dir, max_retries)
+            click.echo(f"Workflow completed: {workflow.id}")
+            click.echo(f"Final state: {workflow.state.value}")
+            if workflow.error:
+                click.echo(f"Error: {workflow.error}", err=True)
+        except Exception as e:
+            click.echo(f"Workflow failed: {e}", err=True)
+            sys.exit(1)
+    else:
+        workflow = orchestrator.submit_workflow(request, working_dir, max_retries)
+        click.echo(f"Workflow created: {workflow.id}")
+        click.echo(f"State: {workflow.state.value}")
+        click.echo(f"\nRun with: panebus workflow-run {workflow.id}")
+
+
+@main.command("workflow-run")
+@click.argument("workflow_id")
+def workflow_run(workflow_id: str) -> None:
+    """Run a workflow through all phases.
+
+    WORKFLOW_ID is the ID of a previously created workflow.
+    """
+    from panebus.orchestrator import Orchestrator, OrchestratorError
+    from panebus.workflow import WorkflowNotFoundError
+
+    orchestrator = Orchestrator()
+
+    try:
+        click.echo(f"Running workflow: {workflow_id}")
+        workflow = orchestrator.run_workflow(workflow_id)
+        click.echo(f"Workflow completed: {workflow.id}")
+        click.echo(f"Final state: {workflow.state.value}")
+        if workflow.error:
+            click.echo(f"Error: {workflow.error}", err=True)
+    except WorkflowNotFoundError:
+        click.echo(f"Workflow not found: {workflow_id}", err=True)
+        sys.exit(1)
+    except OrchestratorError as e:
+        click.echo(f"Orchestrator error: {e}", err=True)
+        sys.exit(1)
+
+
+@main.command("workflow-status")
+@click.argument("workflow_id")
+@click.option("--json", "as_json", is_flag=True, help="Output as JSON")
+def workflow_status(workflow_id: str, as_json: bool) -> None:
+    """Show status of a workflow.
+
+    WORKFLOW_ID is the workflow to check.
+    """
+    from panebus.orchestrator import Orchestrator
+    from panebus.workflow import WorkflowNotFoundError
+
+    orchestrator = Orchestrator()
+
+    try:
+        status = orchestrator.get_workflow_status(workflow_id)
+
+        if as_json:
+            click.echo(json.dumps(status, indent=2))
+        else:
+            click.echo(f"Workflow: {status['id']}")
+            click.echo("=" * 50)
+            click.echo(f"State:    {status['state']}")
+            click.echo(f"Request:  {status['original_request']}")
+            click.echo(f"Phases completed: {status['phase_count']}")
+            click.echo(f"Review:   {'✓' if status['has_review'] else '✗'}")
+            click.echo(f"Plan:     {'✓' if status['has_plan'] else '✗'}")
+            click.echo(f"Work:     {'✓' if status['has_work'] else '✗'}")
+            click.echo(f"Compound: {'✓' if status['has_compound'] else '✗'}")
+            if status['error']:
+                click.echo(f"\nError ({status['error_phase']}): {status['error']}")
+
+    except WorkflowNotFoundError:
+        click.echo(f"Workflow not found: {workflow_id}", err=True)
+        sys.exit(1)
+
+
+@main.command("workflows")
+@click.option("--count", "-n", default=20, help="Number of workflows to show")
+@click.option("--active", is_flag=True, help="Show only active workflows")
+@click.option("--json", "as_json", is_flag=True, help="Output as JSON")
+def workflows_list(count: int, active: bool, as_json: bool) -> None:
+    """List workflows."""
+    from panebus.workflow import WorkflowManager
+
+    mgr = WorkflowManager()
+
+    if active:
+        all_workflows = mgr.list_active()
+    else:
+        all_workflows = mgr.list_all()
+
+    # Sort by created_at descending and limit
+    workflows = sorted(all_workflows, key=lambda w: w.created_at, reverse=True)[:count]
+
+    if as_json:
+        data = [
+            {
+                "id": w.id,
+                "state": w.state.value,
+                "request": w.original_request[:100],
+                "created_at": w.created_at,
+            }
+            for w in workflows
+        ]
+        click.echo(json.dumps(data, indent=2))
+    else:
+        if not workflows:
+            click.echo("No workflows found")
+            return
+
+        click.echo(f"Workflows ({len(workflows)} shown):")
+        click.echo("-" * 70)
+        for w in workflows:
+            request_preview = w.original_request[:40]
+            if len(w.original_request) > 40:
+                request_preview += "..."
+            click.echo(f"  {w.id[:8]}...  {w.state.value:<15} {request_preview}")
+
+
+@main.command("workflow-delete")
+@click.argument("workflow_id")
+@click.confirmation_option(prompt="Are you sure you want to delete this workflow?")
+def workflow_delete(workflow_id: str) -> None:
+    """Delete a workflow."""
+    from panebus.workflow import WorkflowManager, WorkflowNotFoundError
+
+    mgr = WorkflowManager()
+
+    try:
+        mgr.get(workflow_id)  # Verify it exists
+        mgr.delete(workflow_id)
+        click.echo(f"Deleted workflow: {workflow_id}")
+    except WorkflowNotFoundError:
+        click.echo(f"Workflow not found: {workflow_id}", err=True)
+        sys.exit(1)
+
+
+@main.command("workflow-system-status")
+def workflow_system_status() -> None:
+    """Show workflow system status."""
+    from panebus.workflow import WorkflowManager
+
+    mgr = WorkflowManager()
+    status = mgr.get_system_status()
+
+    click.echo("Workflow System Status")
+    click.echo("=" * 40)
+    click.echo(f"Total workflows:  {status['total_workflows']}")
+    click.echo(f"Active workflows: {status['active_workflows']}")
+
+    if status['by_state']:
+        click.echo("\nBy State:")
+        for state, count in sorted(status['by_state'].items()):
+            click.echo(f"  {state:<20} {count}")
+
+
+@main.command("orchestrator")
+def orchestrator_cmd() -> None:
+    """Start the orchestrator console."""
+    from panebus.orchestrator import main as orchestrator_main
+
+    orchestrator_main()
+
+
 if __name__ == "__main__":
     main()

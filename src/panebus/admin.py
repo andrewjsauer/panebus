@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 from panebus.config import Config, get_config
 from panebus.logging import bind_context, get_logger
 from panebus.redis_client import RedisClient
-from panebus.schema import Command, DLQEntry, PaneMeta
+from panebus.schema import Command, CommandResponse, DLQEntry, PaneMeta
 
 log = get_logger()
 
@@ -138,6 +139,106 @@ class Admin:
                 )
 
         return dispatched
+
+    def dispatch_and_wait(
+        self,
+        pane_id: str,
+        command: Command,
+        timeout: float | None = None,
+    ) -> CommandResponse | None:
+        """Dispatch a command and wait for response.
+
+        Uses the reply_to channel pattern for synchronous communication.
+
+        Args:
+            pane_id: Target pane ID
+            command: Command to dispatch (will have reply_to set)
+            timeout: Timeout in seconds (defaults to config.timing.command_timeout)
+
+        Returns:
+            CommandResponse if received, None if timeout
+
+        Raises:
+            PaneNotFoundError: If pane is not active
+            QueueFullError: If pane queue exceeds max depth
+        """
+        if timeout is None:
+            timeout = self.config.timing.command_timeout
+
+        # Generate unique reply channel if not set
+        if command.reply_to is None:
+            reply_channel = f"reply:{uuid.uuid4()}"
+            # Create new command with reply_to set
+            command = Command(
+                id=command.id,
+                type=command.type,
+                payload=command.payload,
+                timeout_ms=command.timeout_ms,
+                reply_to=reply_channel,
+                trace_id=command.trace_id,
+                created_at=command.created_at,
+            )
+        else:
+            reply_channel = command.reply_to
+
+        # Dispatch the command
+        self.dispatch(pane_id, command)
+
+        log.info(
+            "dispatch_waiting",
+            pane_id=pane_id,
+            command_id=command.id,
+            reply_channel=reply_channel,
+        )
+
+        # Wait for response
+        response_json = self.redis.wait_for_response(reply_channel, timeout)
+
+        if response_json is None:
+            log.warning(
+                "dispatch_timeout",
+                pane_id=pane_id,
+                command_id=command.id,
+                timeout=timeout,
+            )
+            return None
+
+        response = CommandResponse.from_json(response_json)
+
+        log.info(
+            "dispatch_response_received",
+            pane_id=pane_id,
+            command_id=command.id,
+            success=response.success,
+        )
+
+        return response
+
+    def dispatch_by_role_and_wait(
+        self,
+        role: str,
+        command: Command,
+        timeout: float | None = None,
+    ) -> CommandResponse | None:
+        """Dispatch to first available pane with role and wait for response.
+
+        Args:
+            role: Target role
+            command: Command to dispatch
+            timeout: Timeout in seconds
+
+        Returns:
+            CommandResponse if received, None if no pane or timeout
+        """
+        panes = self.find_panes_by_role(role)
+        if not panes:
+            log.warning("no_panes_with_role", role=role)
+            return None
+
+        # Pick the pane with lowest queue depth
+        best_pane = min(panes, key=lambda p: self.redis.get_queue_depth(p.pane_id))
+
+        return self.dispatch_and_wait(best_pane.pane_id, command, timeout)
 
     # Status
     def get_queue_depth(self, pane_id: str) -> int:

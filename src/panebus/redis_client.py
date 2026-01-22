@@ -309,3 +309,83 @@ class RedisClient:
             "events", start, end, count=count
         )
         return result
+
+    # Workflow state management
+    def save_workflow(self, workflow_id: str, workflow_json: str) -> None:
+        """Save workflow state to Redis."""
+        self._client.hset("workflows", workflow_id, workflow_json)
+        log.debug("workflow_saved", workflow_id=workflow_id)
+
+    def get_workflow(self, workflow_id: str) -> str | None:
+        """Get workflow state from Redis."""
+        return self._client.hget("workflows", workflow_id)
+
+    def delete_workflow(self, workflow_id: str) -> None:
+        """Delete a workflow from Redis."""
+        self._client.hdel("workflows", workflow_id)
+
+    def list_workflows(self) -> dict[str, str]:
+        """Get all workflows."""
+        return self._client.hgetall("workflows")
+
+    def list_workflow_ids(self) -> list[str]:
+        """Get all workflow IDs."""
+        return list(self._client.hkeys("workflows"))
+
+    # Response pub/sub for reply_to channels
+    def publish_response(self, channel: str, response_json: str) -> None:
+        """Publish a command response to a reply channel."""
+        self._client.publish(channel, response_json)
+        log.debug("response_published", channel=channel)
+
+    def subscribe_response(self, channel: str) -> Any:
+        """Create a pubsub subscription for a response channel."""
+        pubsub = self._client.pubsub()
+        pubsub.subscribe(channel)
+        return pubsub
+
+    def wait_for_response(self, channel: str, timeout: float) -> str | None:
+        """Wait for a response on a channel with timeout.
+
+        Returns the response message or None if timeout.
+        """
+        pubsub = self._client.pubsub()
+        pubsub.subscribe(channel)
+
+        try:
+            # First message is subscription confirmation, skip it
+            start_time = time.time()
+            while True:
+                elapsed = time.time() - start_time
+                if elapsed >= timeout:
+                    return None
+
+                remaining = timeout - elapsed
+                message = pubsub.get_message(timeout=min(remaining, 1.0))
+
+                if message is None:
+                    continue
+
+                if message["type"] == "message":
+                    return message["data"]  # type: ignore[no-any-return]
+
+        finally:
+            pubsub.unsubscribe(channel)
+            pubsub.close()
+
+    # Active workflow tracking
+    def set_active_workflow(self, pane_id: str, workflow_id: str) -> None:
+        """Set the currently active workflow for a pane."""
+        self._client.hset("workflows:active", pane_id, workflow_id)
+
+    def get_active_workflow(self, pane_id: str) -> str | None:
+        """Get the currently active workflow for a pane."""
+        return self._client.hget("workflows:active", pane_id)
+
+    def clear_active_workflow(self, pane_id: str) -> None:
+        """Clear the active workflow for a pane."""
+        self._client.hdel("workflows:active", pane_id)
+
+    def get_all_active_workflows(self) -> dict[str, str]:
+        """Get all active workflows by pane."""
+        return self._client.hgetall("workflows:active")

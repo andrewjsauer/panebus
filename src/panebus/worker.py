@@ -11,7 +11,7 @@ from typing import Any
 from panebus.config import Config, get_config
 from panebus.logging import bind_context, get_logger
 from panebus.redis_client import RedisClient
-from panebus.schema import Command, DLQEntry, PromptPayload
+from panebus.schema import Command, CommandResponse, DLQEntry, PromptPayload, WorkflowCommand
 
 log = get_logger()
 
@@ -139,6 +139,9 @@ class Worker:
                 continue
 
             cmd: Command | None = None
+            result: Any = None
+            error: str | None = None
+
             try:
                 cmd = Command.from_json(raw)
                 log.info("command_received", command_id=cmd.id, type=cmd.type)
@@ -173,26 +176,70 @@ class Worker:
 
                 log.info("command_succeeded", command_id=cmd.id)
 
+                # Publish response if reply_to is set
+                if cmd.reply_to:
+                    self._publish_response(cmd, success=True, output=str(result))
+
             except Exception as e:
+                error = str(e)
                 log.error(
                     "command_failed",
                     command_id=cmd.id if cmd is not None else "unknown",
-                    error=str(e),
+                    error=error,
                 )
 
                 # Failure path - move to DLQ
                 self.redis.ack_command(self.pane_id, raw)
-                self._send_to_dlq(raw, str(e), type(e).__name__)
+                self._send_to_dlq(raw, error, type(e).__name__)
 
                 if cmd is not None:
                     self.redis.emit_event(
                         "command_failed",
                         self.pane_id,
-                        {"command_id": cmd.id, "error": str(e)},
+                        {"command_id": cmd.id, "error": error},
                     )
+
+                    # Publish error response if reply_to is set
+                    if cmd.reply_to:
+                        self._publish_response(cmd, success=False, error=error)
 
             finally:
                 self.current_command = None
+
+    def _publish_response(
+        self,
+        cmd: Command,
+        success: bool,
+        output: str = "",
+        error: str | None = None,
+    ) -> None:
+        """Publish command response to reply_to channel."""
+        if not cmd.reply_to:
+            return
+
+        response = CommandResponse(
+            command_id=cmd.id,
+            success=success,
+            output=output,
+            error=error,
+            pane_id=self.pane_id,
+        )
+
+        try:
+            self.redis.publish_response(cmd.reply_to, response.to_json())
+            log.debug(
+                "response_published",
+                command_id=cmd.id,
+                reply_to=cmd.reply_to,
+                success=success,
+            )
+        except Exception as e:
+            log.error(
+                "response_publish_failed",
+                command_id=cmd.id,
+                reply_to=cmd.reply_to,
+                error=str(e),
+            )
 
     def _execute(self, cmd: Command) -> Any:
         """Execute a command based on its type."""
@@ -201,6 +248,9 @@ class Worker:
 
         elif cmd.type == "prompt":
             return self._handle_prompt(cmd)
+
+        elif cmd.type == "workflow":
+            return self._handle_workflow(cmd)
 
         elif cmd.type == "shutdown":
             self._shutdown_requested.set()
@@ -253,6 +303,104 @@ class Worker:
             raise
         except FileNotFoundError as e:
             log.error("claude_not_found")
+            raise RuntimeError(
+                "Claude Code CLI not found. Install with: npm install -g @anthropic-ai/claude-code"
+            ) from e
+
+    def _handle_workflow(self, cmd: Command) -> str:
+        """Handle a workflow command by invoking a Claude skill.
+
+        Workflow commands invoke specific skills (e.g., /workflows:review)
+        and pass context from previous phases.
+        """
+        workflow_cmd = WorkflowCommand.model_validate(cmd.payload)
+        log.info(
+            "workflow_command_received",
+            workflow_id=workflow_cmd.workflow_id,
+            phase=workflow_cmd.phase,
+            skill=workflow_cmd.skill,
+        )
+
+        # Build the prompt with context
+        prompt = self._build_workflow_prompt(workflow_cmd)
+
+        # Determine working directory
+        working_dir = workflow_cmd.context.get("working_dir")
+
+        # Invoke Claude with the skill
+        return self._invoke_skill(workflow_cmd.skill, prompt, working_dir)
+
+    def _build_workflow_prompt(self, workflow_cmd: WorkflowCommand) -> str:
+        """Build a prompt for the workflow phase."""
+        context = workflow_cmd.context
+        original_request = context.get("original_request", "")
+
+        # Build context section based on phase
+        context_parts = [f"Original Request: {original_request}"]
+
+        if "review_findings" in context and context["review_findings"]:
+            context_parts.append(f"\nReview Findings:\n{context['review_findings'][:5000]}")
+
+        if "plan" in context and context["plan"]:
+            context_parts.append(f"\nImplementation Plan:\n{context['plan'][:5000]}")
+
+        if "work_output" in context and context["work_output"]:
+            context_parts.append(f"\nWork Output:\n{context['work_output'][:5000]}")
+
+        context_section = "\n".join(context_parts)
+
+        # Build the full prompt
+        prompt = f"""You are executing workflow phase: {workflow_cmd.phase}
+Workflow ID: {workflow_cmd.workflow_id}
+
+Context:
+{context_section}
+
+Execute the {workflow_cmd.phase} phase for this workflow."""
+
+        return prompt
+
+    def _invoke_skill(self, skill: str, prompt: str, working_dir: str | None = None) -> str:
+        """Invoke a Claude skill with the given prompt.
+
+        Uses the claude CLI with the skill parameter.
+        """
+        log.info("invoking_skill", skill=skill, prompt_length=len(prompt))
+
+        # Build claude command with skill
+        claude_args = [
+            "claude",
+            "--dangerously-skip-permissions",
+            "-p",
+            f"{skill} {prompt}",
+        ]
+
+        try:
+            result = subprocess.run(
+                claude_args,
+                capture_output=True,
+                text=True,
+                timeout=self.config.timing.command_timeout,
+                cwd=working_dir,
+            )
+
+            if result.returncode != 0:
+                log.warning(
+                    "skill_nonzero_exit",
+                    skill=skill,
+                    returncode=result.returncode,
+                    stderr=result.stderr[:500] if result.stderr else None,
+                )
+
+            output = result.stdout or result.stderr or "No output"
+            log.info("skill_completed", skill=skill, output_length=len(output))
+            return output
+
+        except subprocess.TimeoutExpired:
+            log.error("skill_timeout", skill=skill, timeout=self.config.timing.command_timeout)
+            raise
+        except FileNotFoundError as e:
+            log.error("claude_not_found_skill", skill=skill)
             raise RuntimeError(
                 "Claude Code CLI not found. Install with: npm install -g @anthropic-ai/claude-code"
             ) from e
