@@ -337,7 +337,7 @@ def workflow_status(workflow_id: str, as_json: bool) -> None:
             click.echo(f"Plan:     {'✓' if status['has_plan'] else '✗'}")
             click.echo(f"Work:     {'✓' if status['has_work'] else '✗'}")
             click.echo(f"Compound: {'✓' if status['has_compound'] else '✗'}")
-            if status['error']:
+            if status["error"]:
                 click.echo(f"\nError ({status['error_phase']}): {status['error']}")
 
     except WorkflowNotFoundError:
@@ -419,9 +419,9 @@ def workflow_system_status() -> None:
     click.echo(f"Total workflows:  {status['total_workflows']}")
     click.echo(f"Active workflows: {status['active_workflows']}")
 
-    if status['by_state']:
+    if status["by_state"]:
         click.echo("\nBy State:")
-        for state, count in sorted(status['by_state'].items()):
+        for state, count in sorted(status["by_state"].items()):
             click.echo(f"  {state:<20} {count}")
 
 
@@ -474,9 +474,18 @@ def workflow_setup(session: str, attach: bool) -> None:
     panebus_cmd = shutil.which("panebus") or "python -m panebus.cli"
 
     # Create session with first pane (orchestrator placeholder)
-    subprocess.run([
-        "tmux", "new-session", "-d", "-s", session, "-n", "workflow",
-    ], check=True)
+    subprocess.run(
+        [
+            "tmux",
+            "new-session",
+            "-d",
+            "-s",
+            session,
+            "-n",
+            "workflow",
+        ],
+        check=True,
+    )
 
     # Split into 5 panes (2x2 grid + 1)
     # Start with horizontal split
@@ -501,26 +510,37 @@ def workflow_setup(session: str, attach: bool) -> None:
     for i, (role, description) in enumerate(roles):
         click.echo(f"  Pane {i}: {description}")
         # Send command to start worker with role
-        subprocess.run([
-            "tmux", "send-keys", "-t", f"{session}:workflow.{i}",
-            f"{panebus_cmd} worker --role {role}", "Enter"
-        ], check=True)
+        subprocess.run(
+            [
+                "tmux",
+                "send-keys",
+                "-t",
+                f"{session}:workflow.{i}",
+                f"{panebus_cmd} worker --role {role}",
+                "Enter",
+            ],
+            check=True,
+        )
 
     # Set pane titles for easy identification
     for i, (role, _) in enumerate(roles):
-        subprocess.run([
-            "tmux", "select-pane", "-t", f"{session}:workflow.{i}",
-            "-T", role
-        ], check=True)
+        subprocess.run(
+            ["tmux", "select-pane", "-t", f"{session}:workflow.{i}", "-T", role], check=True
+        )
 
     # Enable pane titles display
-    subprocess.run([
-        "tmux", "set-option", "-t", session, "pane-border-status", "top"
-    ], check=True)
-    subprocess.run([
-        "tmux", "set-option", "-t", session, "pane-border-format",
-        " #{pane_index}: #{pane_title} "
-    ], check=True)
+    subprocess.run(["tmux", "set-option", "-t", session, "pane-border-status", "top"], check=True)
+    subprocess.run(
+        [
+            "tmux",
+            "set-option",
+            "-t",
+            session,
+            "pane-border-format",
+            " #{pane_index}: #{pane_title} ",
+        ],
+        check=True,
+    )
 
     click.echo()
     click.echo(f"Workflow session '{session}' created with 5 panes.")
@@ -534,10 +554,197 @@ def workflow_setup(session: str, attach: bool) -> None:
     click.echo()
 
     if attach:
-        click.echo(f"Attaching to session...")
+        click.echo("Attaching to session...")
         subprocess.run(["tmux", "attach", "-t", session])
     else:
         click.echo(f"Attach with: tmux attach -t {session}")
+
+
+@main.command("ask")
+@click.argument("task", nargs=-1, required=True)
+@click.option("--wait/--no-wait", default=True, help="Wait for workflow to complete")
+@click.option("--timeout", default=600, help="Timeout in seconds (default: 10 min)")
+@click.option("--working-dir", "-d", default=None, help="Working directory (default: current)")
+@click.option("--verbose", "-v", is_flag=True, help="Show detailed logs")
+def ask(
+    task: tuple[str, ...], wait: bool, timeout: int, working_dir: str | None, verbose: bool
+) -> None:
+    """Send a natural language task to the orchestrator.
+
+    The orchestrator will automatically:
+      1. Review the codebase
+      2. Plan the implementation
+      3. Execute the work
+      4. Document learnings (if valuable)
+
+    Examples:
+        panebus ask Fix the failing tests
+        panebus ask Add user authentication to the API
+        panebus ask "Review auth.py for security issues"
+        panebus ask --no-wait Refactor the payment module
+    """
+    import logging
+    import os
+    import time
+
+    from panebus.orchestrator import Orchestrator, OrchestratorError
+    from panebus.schema import WorkflowState
+
+    # Suppress logs unless verbose mode
+    if not verbose:
+        logging.getLogger().setLevel(logging.WARNING)
+        # Also suppress structlog output
+        import structlog
+
+        structlog.configure(
+            wrapper_class=structlog.make_filtering_bound_logger(logging.WARNING),
+        )
+
+    # Join task arguments into a single string
+    task_text = " ".join(task)
+
+    # Default to current working directory
+    if working_dir is None:
+        working_dir = os.getcwd()
+
+    click.echo()
+    click.echo("=" * 60)
+    click.echo(f"  Task: {task_text}")
+    click.echo(f"  Dir:  {working_dir}")
+    click.echo("=" * 60)
+    click.echo()
+
+    orchestrator = Orchestrator()
+
+    if wait:
+        workflow = orchestrator.submit_workflow(task_text, working_dir)
+        click.echo(f"Workflow started: {workflow.id[:8]}...")
+        click.echo()
+
+        # Run with progress display
+        start_time = time.time()
+        last_state = None
+        shown_outputs = set()  # Track which phase outputs we've shown
+
+        try:
+            import threading
+
+            result_workflow = [None]
+            error_holder = [None]
+
+            def run_workflow():
+                try:
+                    result_workflow[0] = orchestrator.run_workflow(workflow.id)
+                except Exception as e:
+                    error_holder[0] = e
+
+            thread = threading.Thread(target=run_workflow)
+            thread.start()
+
+            # Poll for status updates and show results as they complete
+            while thread.is_alive():
+                elapsed = int(time.time() - start_time)
+                if elapsed > timeout:
+                    click.echo(f"\nTimeout after {timeout}s", err=True)
+                    sys.exit(1)
+
+                try:
+                    current = orchestrator.workflow_mgr.get(workflow.id)
+
+                    # Show state changes
+                    if current.state != last_state:
+                        state_name = current.state.value.replace("_", " ").title()
+                        if "complete" in current.state.value.lower():
+                            click.echo(f"  ✓ {state_name} ({elapsed}s)")
+                        else:
+                            click.echo(f"  → {state_name}...")
+                        last_state = current.state
+
+                    # Show phase outputs as they complete
+                    if current.review_output and "review" not in shown_outputs:
+                        shown_outputs.add("review")
+                        click.echo()
+                        click.echo("  ┌─ Review Findings ─────────────────────────")
+                        for line in current.review_output[:800].split("\n")[:10]:
+                            click.echo(f"  │ {line}")
+                        if len(current.review_output) > 800:
+                            click.echo("  │ ...")
+                        click.echo("  └────────────────────────────────────────────")
+                        click.echo()
+
+                    if current.plan_output and "plan" not in shown_outputs:
+                        shown_outputs.add("plan")
+                        click.echo()
+                        click.echo("  ┌─ Plan ────────────────────────────────────")
+                        for line in current.plan_output[:800].split("\n")[:10]:
+                            click.echo(f"  │ {line}")
+                        if len(current.plan_output) > 800:
+                            click.echo("  │ ...")
+                        click.echo("  └────────────────────────────────────────────")
+                        click.echo()
+
+                except Exception:
+                    pass
+
+                time.sleep(2)
+
+            thread.join()
+
+            if error_holder[0]:
+                raise error_holder[0]
+
+            workflow = result_workflow[0] or orchestrator.workflow_mgr.get(workflow.id)
+
+        except OrchestratorError as e:
+            click.echo(f"\nOrchestrator error: {e}", err=True)
+            sys.exit(1)
+        except KeyboardInterrupt:
+            click.echo("\nInterrupted. Workflow may still be running.")
+            click.echo(f"Check status with: panebus workflow-status {workflow.id}")
+            sys.exit(1)
+
+        # Show final results
+        click.echo()
+        click.echo("=" * 60)
+        if workflow.state == WorkflowState.DONE:
+            click.echo("  ✓ WORKFLOW COMPLETE")
+        else:
+            click.echo(f"  ✗ WORKFLOW {workflow.state.value.upper()}")
+        click.echo("=" * 60)
+
+        if workflow.state == WorkflowState.DONE:
+            # Show work output (the main result) - skip review/plan since shown above
+            if workflow.work_output and "work" not in shown_outputs:
+                click.echo()
+                click.echo("  ┌─ Work Output ──────────────────────────────")
+                for line in workflow.work_output[:1500].split("\n")[:20]:
+                    click.echo(f"  │ {line}")
+                if len(workflow.work_output) > 1500:
+                    click.echo("  │ ...")
+                click.echo("  └────────────────────────────────────────────")
+
+            if workflow.compound_output:
+                click.echo()
+                click.echo("  ┌─ Documented Learnings ───────────────────")
+                for line in workflow.compound_output[:500].split("\n")[:8]:
+                    click.echo(f"  │ {line}")
+                if len(workflow.compound_output) > 500:
+                    click.echo("  │ ...")
+                click.echo("  └────────────────────────────────────────────")
+
+        elif workflow.state == WorkflowState.FAILED:
+            click.echo()
+            click.echo(f"  Error: {workflow.error}", err=True)
+            sys.exit(1)
+
+        click.echo()
+
+    else:
+        # Fire and forget
+        workflow = orchestrator.submit_workflow(task_text, working_dir)
+        click.echo(f"Workflow submitted: {workflow.id}")
+        click.echo(f"Check status with: panebus workflow-status {workflow.id}")
+        click.echo(f"Run with: panebus workflow-run {workflow.id}")
 
 
 @main.command("workflow-teardown")

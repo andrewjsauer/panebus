@@ -22,7 +22,6 @@ from panebus.schema import (
     CommandResponse,
     PhaseResult,
     Workflow,
-    WorkflowCommand,
     WorkflowPhase,
     WorkflowState,
 )
@@ -350,7 +349,7 @@ class Orchestrator:
 Original Request:
 {workflow.original_request}
 
-Phase: {phase.value} ({phase_descriptions.get(phase, 'unknown')})
+Phase: {phase.value} ({phase_descriptions.get(phase, "unknown")})
 
 Phase Output:
 {truncated_output}
@@ -417,7 +416,7 @@ Original Request:
 {workflow.original_request}
 
 Work Output Summary:
-{(workflow.work_output or '')[:2000]}
+{(workflow.work_output or "")[:2000]}
 
 Should this work be documented for future reference?
 
@@ -466,7 +465,9 @@ Respond with exactly: YES or NO"""
             {
                 "id": w.id,
                 "state": w.state.value,
-                "request": w.original_request[:50] + "..." if len(w.original_request) > 50 else w.original_request,
+                "request": w.original_request[:50] + "..."
+                if len(w.original_request) > 50
+                else w.original_request,
                 "created_at": w.created_at,
             }
             for w in workflows

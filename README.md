@@ -115,7 +115,29 @@ Or use the bootstrap script:
 panebus watchdog
 ```
 
-### 4. Dispatch commands
+### 4. Send tasks (natural language)
+
+```bash
+# Simple natural language task dispatch
+panebus ask Fix the failing tests
+
+# With specific working directory
+panebus ask -d /path/to/project Add user authentication
+
+# Fire and forget (don't wait for completion)
+panebus ask --no-wait Refactor the payment module
+
+# Verbose mode (show detailed logs)
+panebus ask -v Investigate the codebase
+```
+
+The `ask` command automatically orchestrates the full workflow:
+1. **Review** - Analyze the codebase
+2. **Plan** - Create implementation plan
+3. **Work** - Execute the plan
+4. **Compound** - Document learnings (if valuable)
+
+### 5. Low-level dispatch (advanced)
 
 ```bash
 # Ping a specific worker
@@ -131,7 +153,7 @@ panebus broadcast ping
 panebus dispatch-role processor ping
 ```
 
-### 5. Check status
+### 6. Check status
 
 ```bash
 # System overview
@@ -145,6 +167,34 @@ panebus dlq list
 
 # View recent events
 panebus events
+```
+
+## Multi-Agent Workflow Setup
+
+For orchestrated multi-agent workflows with visual debugging:
+
+```bash
+# Set up tmux session with 5 specialized panes
+panebus workflow-setup
+
+# This creates:
+#   Pane 0: Orchestrator - coordinates workflow phases
+#   Pane 1: Planner - creates implementation plans
+#   Pane 2: Reviewer - analyzes codebase
+#   Pane 3: Worker - executes the plan
+#   Pane 4: Compounder - documents learnings
+
+# Then from another terminal, send tasks:
+panebus ask Fix the authentication bug
+
+# Tear down when done
+panebus workflow-teardown
+```
+
+**Note:** For simple tasks, you may not need the full multi-agent setup. Consider using Claude Code directly:
+
+```bash
+claude -p "Fix the authentication bug"
 ```
 
 ## Configuration
@@ -172,6 +222,40 @@ PANEBUS_LOG_LEVEL=DEBUG
 ```
 
 ## CLI Reference
+
+### Task Commands
+
+```bash
+# Send a natural language task (recommended)
+panebus ask TASK...
+
+# Options:
+#   --wait/--no-wait    Wait for workflow completion (default: wait)
+#   --timeout N         Timeout in seconds (default: 600)
+#   -d, --working-dir   Working directory (default: current)
+#   -v, --verbose       Show detailed logs
+
+# Examples:
+panebus ask Fix the failing tests
+panebus ask -d /path/to/project Add user authentication
+panebus ask --no-wait Refactor the payment module
+```
+
+### Workflow Commands
+
+```bash
+# Set up multi-agent tmux session
+panebus workflow-setup [--session NAME] [--no-attach]
+
+# Tear down session
+panebus workflow-teardown [SESSION]
+
+# Check workflow status
+panebus workflow-status WORKFLOW_ID [--json]
+
+# List workflows
+panebus workflows [--count N] [--active] [--json]
+```
 
 ### Worker Commands
 

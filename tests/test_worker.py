@@ -138,23 +138,28 @@ class TestWorkerCommandExecution:
         worker = Worker(pane_id="%1")
         monkeypatch.setattr(worker, "redis", redis_client)
 
-        # Mock subprocess.run to avoid actually invoking Claude
-        mock_result = MagicMock()
-        mock_result.returncode = 0
-        mock_result.stdout = "Claude response: processed your prompt"
-        mock_result.stderr = ""
+        # Mock subprocess.Popen for streaming output
+        mock_process = MagicMock()
+        mock_process.returncode = 0
+        mock_process.poll.side_effect = [None, 0]  # Running, then done
+        mock_process.stdout.readline.side_effect = [
+            "Claude response: processed your prompt\n",
+            "",  # Empty string signals EOF
+        ]
+        mock_process.stdout.read.return_value = ""
 
-        with patch("panebus.worker.subprocess.run", return_value=mock_result) as mock_run:
-            cmd = Command(type="prompt", payload={"text": "Hello, agent!"})
-            result = worker._execute(cmd)
+        with patch("panebus.worker.subprocess.Popen", return_value=mock_process) as mock_popen:
+            with patch("shutil.which", return_value=None):  # Skip script command
+                cmd = Command(type="prompt", payload={"text": "Hello, agent!"})
+                result = worker._execute(cmd)
 
-            # Verify Claude was called with correct args
-            mock_run.assert_called_once()
-            call_args = mock_run.call_args
-            assert call_args[0][0][0] == "claude"
-            assert "--dangerously-skip-permissions" in call_args[0][0]
-            assert "-p" in call_args[0][0]
-            assert "Hello, agent!" in call_args[0][0]
+                # Verify Claude was called with correct args
+                mock_popen.assert_called_once()
+                call_args = mock_popen.call_args
+                assert call_args[0][0][0] == "claude"
+                assert "--dangerously-skip-permissions" in call_args[0][0]
+                assert "-p" in call_args[0][0]
+                assert "Hello, agent!" in call_args[0][0]
 
         assert "Claude response" in result
 

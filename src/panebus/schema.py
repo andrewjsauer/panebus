@@ -10,7 +10,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-
 # Workflow Orchestration Types
 
 
@@ -46,7 +45,11 @@ WORKFLOW_TRANSITIONS: dict[WorkflowState, list[WorkflowState]] = {
     WorkflowState.PLANNING: [WorkflowState.PLAN_COMPLETE, WorkflowState.FAILED],
     WorkflowState.PLAN_COMPLETE: [WorkflowState.WORKING, WorkflowState.FAILED],
     WorkflowState.WORKING: [WorkflowState.WORK_COMPLETE, WorkflowState.FAILED],
-    WorkflowState.WORK_COMPLETE: [WorkflowState.COMPOUNDING, WorkflowState.DONE, WorkflowState.FAILED],
+    WorkflowState.WORK_COMPLETE: [
+        WorkflowState.COMPOUNDING,
+        WorkflowState.DONE,
+        WorkflowState.FAILED,
+    ],
     WorkflowState.COMPOUNDING: [WorkflowState.DONE, WorkflowState.FAILED],
     WorkflowState.DONE: [],
     WorkflowState.FAILED: [],

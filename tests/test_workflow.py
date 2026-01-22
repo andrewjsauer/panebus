@@ -177,9 +177,10 @@ class TestWorkflowManager:
         w2 = mgr.create("Task 2")
         mgr.create("Task 3")
 
-        # Mark w1 as done, w2 as failed
-        mgr.mark_done(w1.id)
-        mgr.fail(w2.id, "Test error")
+        # Mark w1 and w2 as failed (PENDING can only go to REVIEWING or FAILED)
+        # PENDING -> DONE is not a valid transition per the state machine
+        mgr.fail(w1.id, "Test error 1")
+        mgr.fail(w2.id, "Test error 2")
 
         active = mgr.list_active()
         assert len(active) == 1

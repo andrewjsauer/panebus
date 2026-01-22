@@ -278,34 +278,7 @@ class Worker:
         # Add working directory if specified
         working_dir = payload.context.get("working_dir") if payload.context else None
 
-        try:
-            result = subprocess.run(
-                claude_args,
-                capture_output=True,
-                text=True,
-                timeout=self.config.timing.command_timeout,
-                cwd=working_dir,
-            )
-
-            if result.returncode != 0:
-                log.warning(
-                    "claude_nonzero_exit",
-                    returncode=result.returncode,
-                    stderr=result.stderr[:500] if result.stderr else None,
-                )
-
-            output = result.stdout or result.stderr or "No output"
-            log.info("claude_completed", output_length=len(output))
-            return output
-
-        except subprocess.TimeoutExpired:
-            log.error("claude_timeout", timeout=self.config.timing.command_timeout)
-            raise
-        except FileNotFoundError as e:
-            log.error("claude_not_found")
-            raise RuntimeError(
-                "Claude Code CLI not found. Install with: npm install -g @anthropic-ai/claude-code"
-            ) from e
+        return self._run_claude_streaming(claude_args, working_dir, "prompt")
 
     def _handle_workflow(self, cmd: Command) -> str:
         """Handle a workflow command by invoking a Claude skill.
@@ -375,35 +348,117 @@ Execute the {workflow_cmd.phase} phase for this workflow."""
             f"{skill} {prompt}",
         ]
 
+        return self._run_claude_streaming(claude_args, working_dir, f"skill:{skill}")
+
+    def _run_claude_streaming(
+        self,
+        claude_args: list[str],
+        working_dir: str | None,
+        label: str,
+    ) -> str:
+        """Run Claude CLI with streaming output to the terminal.
+
+        Streams output line-by-line so users can see progress in tmux panes.
+        Uses a background thread to handle reading while monitoring timeout.
+        """
+        import sys
+        import threading
+        import time
+
+        timeout = self.config.timing.command_timeout
+        start_time = time.time()
+
+        print(f"\n{'=' * 60}", flush=True)
+        print(f"[{label}] Starting Claude...", flush=True)
+        print(f"{'=' * 60}\n", flush=True)
+
         try:
-            result = subprocess.run(
-                claude_args,
-                capture_output=True,
+            # Use script/unbuffer to force line buffering, or fall back to direct
+            # Try using 'script' to create a pseudo-TTY (forces unbuffered output)
+            import shutil
+
+            if shutil.which("script"):
+                # macOS/Linux: use script to create pseudo-TTY
+                full_cmd = ["script", "-q", "/dev/null"] + claude_args
+            else:
+                full_cmd = claude_args
+
+            process = subprocess.Popen(
+                full_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
                 text=True,
-                timeout=self.config.timing.command_timeout,
                 cwd=working_dir,
+                bufsize=0,  # Unbuffered
             )
-
-            if result.returncode != 0:
-                log.warning(
-                    "skill_nonzero_exit",
-                    skill=skill,
-                    returncode=result.returncode,
-                    stderr=result.stderr[:500] if result.stderr else None,
-                )
-
-            output = result.stdout or result.stderr or "No output"
-            log.info("skill_completed", skill=skill, output_length=len(output))
-            return output
-
-        except subprocess.TimeoutExpired:
-            log.error("skill_timeout", skill=skill, timeout=self.config.timing.command_timeout)
-            raise
         except FileNotFoundError as e:
-            log.error("claude_not_found_skill", skill=skill)
+            log.error("claude_not_found", label=label)
             raise RuntimeError(
                 "Claude Code CLI not found. Install with: npm install -g @anthropic-ai/claude-code"
             ) from e
+
+        output_lines: list[str] = []
+        read_complete = threading.Event()
+
+        def reader_thread():
+            """Read output in background thread."""
+            try:
+                for line in iter(process.stdout.readline, ""):
+                    if not line:
+                        break
+                    output_lines.append(line)
+                    # Print to terminal immediately
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+            finally:
+                read_complete.set()
+
+        # Start reader thread
+        reader = threading.Thread(target=reader_thread, daemon=True)
+        reader.start()
+
+        try:
+            # Wait for process with timeout, showing heartbeat
+            last_heartbeat = time.time()
+            while process.poll() is None:
+                elapsed = time.time() - start_time
+                if elapsed > timeout:
+                    process.kill()
+                    log.error("claude_timeout", label=label, timeout=timeout)
+                    raise subprocess.TimeoutExpired(claude_args, timeout)
+
+                # Show heartbeat every 10 seconds if no output yet
+                if time.time() - last_heartbeat > 10:
+                    if not output_lines:
+                        print(f"  ... still working ({int(elapsed)}s)", flush=True)
+                    last_heartbeat = time.time()
+
+                time.sleep(0.1)
+
+            # Wait for reader to finish (with small timeout)
+            reader.join(timeout=2.0)
+
+            # Check return code
+            if process.returncode != 0:
+                log.warning(
+                    "claude_nonzero_exit",
+                    label=label,
+                    returncode=process.returncode,
+                )
+
+            output = "".join(output_lines) or "No output"
+
+            print(f"\n{'=' * 60}", flush=True)
+            print(f"[{label}] Completed ({len(output)} chars)", flush=True)
+            print(f"{'=' * 60}\n", flush=True)
+
+            log.info("claude_completed", label=label, output_length=len(output))
+            return output
+
+        except Exception:
+            process.kill()
+            process.wait()
+            raise
 
     def _send_to_dlq(self, raw_command: str, error: str, error_type: str) -> None:
         """Send failed command to dead letter queue."""
@@ -463,6 +518,7 @@ def get_pane_id() -> str:
 
     # Not in tmux, generate a unique ID
     import uuid
+
     return f"standalone-{uuid.uuid4().hex[:8]}"
 
 

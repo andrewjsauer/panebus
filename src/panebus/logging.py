@@ -52,10 +52,12 @@ def configure_logging(level: str = "INFO", json_format: bool = False) -> None:
         if json_format:
             processors.append(structlog.processors.JSONRenderer())
         else:
-            processors.append(structlog.dev.ConsoleRenderer(
-                colors=True,
-                exception_formatter=structlog.dev.plain_traceback,
-            ))
+            processors.append(
+                structlog.dev.ConsoleRenderer(
+                    colors=True,
+                    exception_formatter=structlog.dev.plain_traceback,
+                )
+            )
 
         # Configure structlog
         structlog.configure(
