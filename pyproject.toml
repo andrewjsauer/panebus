@@ -38,7 +38,7 @@ dev = [
     "pre-commit>=3.0.0",
 ]
 metrics = [
-    "prometheus-client>=0.19.0",
+    "prometheus-client>=0.25.0",
 ]
 tracing = [
     "opentelemetry-api>=1.22.0",
