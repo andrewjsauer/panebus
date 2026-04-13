@@ -42,7 +42,7 @@ metrics = [
 ]
 tracing = [
     "opentelemetry-api>=1.22.0",
-    "opentelemetry-sdk>=1.22.0",
+    "opentelemetry-sdk>=1.41.0",
     "opentelemetry-exporter-otlp>=1.22.0",
 ]
 
